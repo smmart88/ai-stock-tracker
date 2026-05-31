@@ -1,0 +1,91 @@
+// ─── YAHOO FINANCE REAL-TIME API ─────────────────────────────────────────────
+// In production (Vercel), we use a serverless function as proxy
+// In dev, vite proxies /api/yahoo → query1.finance.yahoo.com
+
+const YF_BASE = typeof process !== 'undefined' && process.env?.VITE_YF_PROXY
+  ? process.env.VITE_YF_PROXY
+  : '/api/yahoo';
+
+export async function fetchYahooQuote(symbol) {
+  try {
+    const url = `${YF_BASE}/v8/finance/chart/${encodeURIComponent(symbol)}?interval=1d&range=1d`;
+    const res = await fetch(url, {
+      headers: { 'Accept': 'application/json' },
+      signal: AbortSignal.timeout(8000)
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const result = data?.chart?.result?.[0];
+    if (!result) return null;
+    const meta = result.meta;
+    const current = meta.regularMarketPrice ?? meta.previousClose;
+    const prev = meta.chartPreviousClose ?? meta.previousClose;
+    const change = current - prev;
+    const changePct = prev ? (change / prev) * 100 : 0;
+    return {
+      current, change, changePct,
+      volume: meta.regularMarketVolume ?? 0,
+      realtime: true
+    };
+  } catch { return null; }
+}
+
+export async function fetchYahooBatch(symbols) {
+  const results = await Promise.allSettled(
+    symbols.map(sym => fetchYahooQuote(sym))
+  );
+  const out = {};
+  symbols.forEach((sym, i) => {
+    const r = results[i];
+    if (r.status === 'fulfilled' && r.value) {
+      out[sym] = { price: r.value.current, change: r.value.change, changePct: r.value.changePct, volume: r.value.volume };
+    }
+  });
+  return out;
+}
+
+export async function fetchYahooHistory(symbol, period) {
+  const intervalMap = { d1: '5m', w1: '30m', m1: '1d', m3: '1d', y1: '1wk' };
+  const rangeMap = { d1: '1d', w1: '5d', m1: '1mo', m3: '3mo', y1: '1y' };
+  try {
+    const url = `${YF_BASE}/v8/finance/chart/${encodeURIComponent(symbol)}?interval=${intervalMap[period]}&range=${rangeMap[period]}`;
+    const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const result = data?.chart?.result?.[0];
+    if (!result) return null;
+    const timestamps = result.timestamp || [];
+    const closes = result.indicators?.quote?.[0]?.close || [];
+    const volumes = result.indicators?.quote?.[0]?.volume || [];
+    const pts = [];
+    timestamps.forEach((ts, i) => {
+      const price = closes[i];
+      if (price == null) return;
+      const d = new Date(ts * 1000);
+      const label = period === 'd1'
+        ? `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`
+        : d.toISOString().split('T')[0];
+      const vol = volumes[i] ?? 0;
+      pts.push({ date: label, price: parseFloat(price.toFixed(4)), volume: vol, value: parseFloat((price * vol).toFixed(0)) });
+    });
+    return pts.length ? pts : null;
+  } catch { return null; }
+}
+
+export async function searchYahooSymbol(query) {
+  try {
+    const url = `${YF_BASE}/v1/finance/search?q=${encodeURIComponent(query)}&quotesCount=8&newsCount=0`;
+    const res = await fetch(url, { signal: AbortSignal.timeout(6000) });
+    if (!res.ok) return [];
+    const data = await res.json();
+    return (data?.quotes || [])
+      .filter(q => q.symbol && q.quoteType !== 'OPTION')
+      .slice(0, 8)
+      .map(q => ({
+        symbol: q.symbol,
+        name: q.longname || q.shortname || q.symbol,
+        exchange: q.exchange || '',
+        type: q.quoteType || 'EQUITY'
+      }));
+  } catch { return []; }
+}
